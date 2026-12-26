@@ -1,0 +1,34 @@
+# Draft Aura Inspector profile (Milestone A/B reference).
+# UNVERIFIED FIELDS — do not apply to production until verified against the live VPS:
+#   - runtime.uid / runtime.gid: aura-inspector Dockerfile currently uses dynamic `adduser -S`
+#   - postgres.service: confirm actual service name via `aura-deploy inspect --app aura-inspector`
+#   - storage migration: existing VPS uses /var/lib/dokku/data/strix-results; migrate explicitly
+apiVersion: aura-deploy/v1
+app: aura-inspector
+scheduler: docker-local
+createAppIfMissing: true
+runtime:
+  uid: 10001
+  gid: 10001
+storage:
+  - name: data
+    containerPath: /app/data
+    access: rw
+    mode: "0750"
+  - name: strix-reports
+    containerPath: /app/strix-reports
+    access: ro
+    mode: "0750"
+postgres:
+  service: aura-inspector-db
+  provision: false
+requiredConfigKeys:
+  - DATABASE_URL
+  - AURA_ADMIN_PASSWORD_HASH
+processes:
+  - web
+healthPath: /healthz
+backup:
+  includeStorage:
+    - data
+  maxAgeHours: 24

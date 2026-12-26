@@ -1,0 +1,29 @@
+# Example fixture profile for local development and disposable VPS testing.
+apiVersion: aura-deploy/v1
+app: aura-fixture
+scheduler: docker-local
+createAppIfMissing: true
+runtime:
+  uid: 10001
+  gid: 10001
+storage:
+  - name: data
+    containerPath: /app/data
+    access: rw
+    mode: "0750"
+  - name: imports
+    containerPath: /app/imports
+    access: ro
+    mode: "0750"
+postgres:
+  service: aura-fixture-db
+  provision: false
+requiredConfigKeys:
+  - DATABASE_URL
+processes:
+  - web
+healthPath: /healthz
+backup:
+  includeStorage:
+    - data
+  maxAgeHours: 24
