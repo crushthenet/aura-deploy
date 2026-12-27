@@ -46,6 +46,24 @@ type Blocker struct {
 	Remedy   string `json:"remedy,omitempty"`
 }
 
+// BackupInfo captures upload and integrity metadata for a completed backup.
+type BackupInfo struct {
+	RemoteURI   string `json:"remote_uri,omitempty"`
+	LocalPath   string `json:"local_path,omitempty"`
+	SizeBytes   int64  `json:"size_bytes"`
+	SHA256      string `json:"sha256"`
+	ETag        string `json:"etag,omitempty"`
+	PrunedCount int    `json:"pruned_count"`
+}
+
+// RemoteBackup describes one remote encrypted backup object in S3-compatible storage.
+type RemoteBackup struct {
+	Key          string `json:"key"`
+	URI          string `json:"uri"`
+	SizeBytes    int64  `json:"size_bytes"`
+	LastModified string `json:"last_modified"`
+}
+
 // Report is the versioned JSON envelope emitted by every aura-deploy command.
 type Report struct {
 	SchemaVersion string                  `json:"schema_version"`
@@ -53,6 +71,8 @@ type Report struct {
 	Command       string                  `json:"command"`
 	Status        string                  `json:"status"` // "ok", "drift", "blocked", "error"
 	Observed      *discover.ObservedState `json:"observed,omitempty"`
+	Backup        *BackupInfo             `json:"backup,omitempty"`
+	Backups       []RemoteBackup          `json:"backups,omitempty"`
 	Checks        []Check                 `json:"checks"`
 	Changes       []Change                `json:"changes"`
 	Blockers      []Blocker               `json:"blockers"`
@@ -186,6 +206,28 @@ func WriteHuman(w io.Writer, rep Report) {
 			if c.Remedy != "" {
 				fmt.Fprintf(w, "         remedy: %s\n", c.Remedy)
 			}
+		}
+	}
+
+	if rep.Backup != nil {
+		fmt.Fprintf(w, "\nBackup artifact:\n")
+		if rep.Backup.RemoteURI != "" {
+			fmt.Fprintf(w, "  Remote URI:   %s\n", rep.Backup.RemoteURI)
+		}
+		if rep.Backup.LocalPath != "" {
+			fmt.Fprintf(w, "  Local path:   %s\n", rep.Backup.LocalPath)
+		}
+		fmt.Fprintf(w, "  Size:         %d bytes\n", rep.Backup.SizeBytes)
+		fmt.Fprintf(w, "  SHA-256:      %s\n", rep.Backup.SHA256)
+		if rep.Backup.PrunedCount > 0 {
+			fmt.Fprintf(w, "  Pruned old:   %d object(s)\n", rep.Backup.PrunedCount)
+		}
+	}
+
+	if len(rep.Backups) > 0 {
+		fmt.Fprintf(w, "\nRemote backups (%d):\n", len(rep.Backups))
+		for _, b := range rep.Backups {
+			fmt.Fprintf(w, "  - %s  (%d bytes, modified %s)\n", b.URI, b.SizeBytes, b.LastModified)
 		}
 	}
 

@@ -34,6 +34,13 @@ backup:
   includeStorage:
     - data
   maxAgeHours: 24
+  s3:
+    bucket: my-backups
+    prefix: prod-01/aura-inspector        # optional; defaults to <app>
+    endpoint: https://nyc3.digitaloceanspaces.com  # optional for AWS S3
+    region: nyc3
+    forcePathStyle: false                 # optional; true for path-style MinIO/custom endpoints
+    retentionDays: 14                     # optional; 0 disables pruning
 ```
 
 ### Validation Rules
@@ -53,6 +60,13 @@ backup:
 - `processes[]`: Non-empty list of valid Dokku process types (`^[a-z][a-z0-9_-]{0,31}$`), unique.
 - `healthPath`: Optional; if set must start with `/` and contain no whitespace or `..`.
 - `backup`: Optional. `includeStorage[]` entries must reference declared `storage[].name` values; `maxAgeHours` must be `>= 0`.
+  - `backup.s3`: Optional non-secret S3-compatible offsite destination metadata (credentials are **never** allowed in YAML; load from a `root:root` `0600` `/etc/aura-deploy/s3.env` or environment variables):
+    - `bucket`: Required valid S3 bucket name.
+    - `prefix`: Optional normalized relative prefix (no leading/trailing `/` or `..`; defaults to `<app>`).
+    - `endpoint`: Optional `https://` or `http://` URL with no embedded credentials.
+    - `region`: Required region identifier (e.g., `nyc3`, `us-east-1`, `auto`).
+    - `forcePathStyle`: Optional boolean (default `false`).
+    - `retentionDays`: Optional integer `>= 0` (`0` disables pruning).
 
 ## Versioned JSON Output Contract (`--json`)
 
@@ -117,3 +131,27 @@ Every command supports `--json`, writing a single clean JSON object to `stdout`.
   ]
 }
 ```
+
+### S3 Backup & Listing JSON Fields (`aura-deploy/v1`, optional)
+
+- `backup` (returned by `aura-deploy backup --json`):
+  ```json
+  "backup": {
+    "remote_uri": "s3://my-backups/prod-01/aura-inspector/aura-inspector-20261227T120000Z.enc",
+    "size_bytes": 48210,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb924...",
+    "etag": "9b2cf535f27731c974343645a3985328",
+    "pruned_count": 2
+  }
+  ```
+- `backups` (returned by `aura-deploy list-backups --json`, sorted newest-first):
+  ```json
+  "backups": [
+    {
+      "key": "prod-01/aura-inspector/aura-inspector-20261227T120000Z.enc",
+      "uri": "s3://my-backups/prod-01/aura-inspector/aura-inspector-20261227T120000Z.enc",
+      "size_bytes": 48210,
+      "last_modified": "2026-12-27T12:00:00Z"
+    }
+  ]
+  ```

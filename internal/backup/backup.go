@@ -28,6 +28,7 @@ import (
 	"github.com/crushthenet/aura-deploy/internal/output"
 	"github.com/crushthenet/aura-deploy/internal/profile"
 	"github.com/crushthenet/aura-deploy/internal/redact"
+	"github.com/crushthenet/aura-deploy/internal/s3store"
 )
 
 const (
@@ -101,11 +102,14 @@ func saveState(stateDir string, rec StateRecord) error {
 	return os.Rename(tmp, final)
 }
 
-// Engine executes backup, verify-backup, and restore workflows.
+// Engine executes backup, verify-backup, list-backups, and restore workflows.
 type Engine struct {
 	Runner   execx.Runner
 	FS       fsx.WriteFS
+	EnvFS    fsx.FS
+	GetEUID  func() int
 	StateDir string
+	S3Store  s3store.ObjectStore
 	// Optional overrides for testing without real Dokku postgres stdin/stdout.
 	PGExportFunc  func(ctx context.Context, service string) ([]byte, error)
 	PGImportFunc  func(ctx context.Context, service string, dump []byte) error
@@ -116,22 +120,39 @@ type Engine struct {
 
 // BackupOptions configures `aura-deploy backup`.
 type BackupOptions struct {
-	OutputPath string
-	KeyFile    string
+	OutputPath        string
+	KeyFile           string
+	Upload            bool
+	KeepLocal         bool
+	S3EnvFile         string
+	S3EnvFileExplicit bool
+	Now               func() time.Time
+}
+
+// ListOptions configures `aura-deploy list-backups`.
+type ListOptions struct {
+	S3EnvFile         string
+	S3EnvFileExplicit bool
 }
 
 // VerifyOptions configures `aura-deploy verify-backup`.
 type VerifyOptions struct {
-	ArchivePath string
-	KeyFile     string
-	Now         func() time.Time
+	ArchivePath       string
+	Latest            bool
+	KeyFile           string
+	S3EnvFile         string
+	S3EnvFileExplicit bool
+	Now               func() time.Time
 }
 
 // RestoreOptions configures `aura-deploy restore`.
 type RestoreOptions struct {
-	ArchivePath string
-	KeyFile     string
-	Execute     bool
+	ArchivePath       string
+	Latest            bool
+	KeyFile           string
+	S3EnvFile         string
+	S3EnvFileExplicit bool
+	Execute           bool
 }
 
 // Result captures the command report and exit code.
@@ -148,12 +169,17 @@ func (e *Engine) hostPath(prof profile.Profile, storageName string) string {
 }
 
 // Backup pauses the app if running, exports PostgreSQL + declared includeStorage directories,
-// encrypts the bundle with AES-256-GCM, and ALWAYS resumes the app if it was running.
+// encrypts the bundle with AES-256-GCM, optionally uploads to S3 + prunes old backups,
+// and ALWAYS resumes the app if it was running.
 func (e *Engine) Backup(ctx context.Context, prof profile.Profile, opts BackupOptions) Result {
 	rep := output.NewReport("backup", prof.App)
-	if strings.TrimSpace(opts.OutputPath) == "" {
+
+	s3Configured := prof.Backup != nil && prof.Backup.S3 != nil
+	shouldUpload := opts.Upload || (s3Configured && strings.TrimSpace(opts.OutputPath) == "")
+
+	if !shouldUpload && strings.TrimSpace(opts.OutputPath) == "" {
 		rep.Status = "error"
-		rep.Error = "--output is required"
+		rep.Error = "--output is required when backup.s3 is not configured"
 		return Result{Report: rep, ExitCode: output.ExitError}
 	}
 	keyMaterial, err := readKeyFile(opts.KeyFile)
@@ -161,6 +187,21 @@ func (e *Engine) Backup(ctx context.Context, prof profile.Profile, opts BackupOp
 		rep.Status = "error"
 		rep.Error = redact.Error(err)
 		return Result{Report: rep, ExitCode: output.ExitError}
+	}
+
+	var store s3store.ObjectStore
+	if shouldUpload {
+		if !s3Configured {
+			rep.Status = "error"
+			rep.Error = "--upload requested but backup.s3 is not configured in profile"
+			return Result{Report: rep, ExitCode: output.ExitError}
+		}
+		store, err = e.resolveS3Store(prof, opts.S3EnvFile, opts.S3EnvFileExplicit)
+		if err != nil {
+			rep.Status = "error"
+			rep.Error = redact.Error(err)
+			return Result{Report: rep, ExitCode: output.ExitError}
+		}
 	}
 
 	ins := &discover.Inspector{Runner: e.Runner, FS: e.FS}
@@ -199,6 +240,9 @@ func (e *Engine) Backup(ctx context.Context, prof profile.Profile, opts BackupOp
 	}
 
 	now := time.Now().UTC()
+	if opts.Now != nil {
+		now = opts.Now().UTC()
+	}
 	manifest := Manifest{
 		SchemaVersion: ManifestSchemaV1,
 		App:           prof.App,
@@ -258,7 +302,7 @@ func (e *Engine) Backup(ctx context.Context, prof profile.Profile, opts BackupOp
 		})
 	}
 
-	// 3. Marshal manifest, bundle tar.gz, encrypt with AES-256-GCM, and write atomically.
+	// 3. Marshal manifest, bundle tar.gz, and encrypt with AES-256-GCM.
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		rep.Status = "error"
@@ -279,49 +323,191 @@ func (e *Engine) Backup(ctx context.Context, prof profile.Profile, opts BackupOp
 		rep.Error = fmt.Sprintf("encrypt backup bundle: %s", redact.Error(err))
 		return Result{Report: rep, ExitCode: output.ExitError}
 	}
+	encDigest := digestBytes(encrypted)
 
-	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0o750); err != nil {
+	// 4. Write encrypted archive to target path or 0700 temp file.
+	filename := fmt.Sprintf("%s-%s.enc", prof.App, now.Format("20060102T150405Z"))
+	localPath := strings.TrimSpace(opts.OutputPath)
+	keepLocal := !shouldUpload || opts.KeepLocal
+	var tmpDir string
+	if localPath == "" {
+		tmpDir, err = os.MkdirTemp("", "aura-deploy-bkp-*")
+		if err != nil {
+			rep.Status = "error"
+			rep.Error = redact.Error(err)
+			return Result{Report: rep, ExitCode: output.ExitError}
+		}
+		_ = os.Chmod(tmpDir, 0o700)
+		localPath = filepath.Join(tmpDir, filename)
+		if !keepLocal {
+			defer os.RemoveAll(tmpDir)
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o750); err != nil {
 		rep.Status = "error"
 		rep.Error = redact.Error(err)
 		return Result{Report: rep, ExitCode: output.ExitError}
 	}
-	tmpOut := opts.OutputPath + ".tmp"
+	tmpOut := localPath + ".tmp"
 	if err := os.WriteFile(tmpOut, encrypted, 0o600); err != nil {
 		rep.Status = "error"
 		rep.Error = redact.Error(err)
 		return Result{Report: rep, ExitCode: output.ExitError}
 	}
-	if err := os.Rename(tmpOut, opts.OutputPath); err != nil {
+	if err := os.Rename(tmpOut, localPath); err != nil {
 		_ = os.Remove(tmpOut)
 		rep.Status = "error"
 		rep.Error = redact.Error(err)
 		return Result{Report: rep, ExitCode: output.ExitError}
 	}
 
+	bInfo := &output.BackupInfo{
+		SizeBytes: encDigest.Size,
+		SHA256:    encDigest.SHA256,
+	}
+	if keepLocal {
+		bInfo.LocalPath = localPath
+	}
+	archiveRef := localPath
+
+	// 5. Upload to S3-compatible offsite storage and prune objects older than retentionDays.
+	if shouldUpload {
+		s3Spec := *prof.Backup.S3
+		prefix := s3Spec.EffectivePrefix(prof.App)
+		remoteKey := prefix + "/" + filename
+		remoteURI := s3store.FormatS3URI(s3Spec.Bucket, remoteKey)
+
+		etag, err := store.PutObject(ctx, s3Spec.Bucket, remoteKey, bytes.NewReader(encrypted), encDigest.Size)
+		if err != nil {
+			rep.Status = "error"
+			rep.Error = redact.Error(err)
+			return Result{Report: rep, ExitCode: output.ExitError}
+		}
+		bInfo.RemoteURI = remoteURI
+		bInfo.ETag = etag
+		archiveRef = remoteURI
+
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.s3.upload",
+			Status:  "pass",
+			Message: fmt.Sprintf("Uploaded encrypted bundle to %s (%d bytes, etag=%s)", remoteURI, encDigest.Size, etag),
+		})
+
+		if !keepLocal && tmpDir == "" {
+			_ = os.Remove(localPath)
+		}
+
+		if s3Spec.RetentionDays > 0 {
+			pruned, perr := pruneOldObjects(ctx, store, s3Spec.Bucket, prefix+"/", remoteKey, now, s3Spec.RetentionDays)
+			bInfo.PrunedCount = pruned
+			if perr != nil {
+				rep.Checks = append(rep.Checks, output.Check{
+					ID:      "backup.s3.prune",
+					Status:  "warn",
+					Message: fmt.Sprintf("Uploaded backup succeeded, but pruning old objects failed: %s", redact.Error(perr)),
+					Remedy:  "Verify DeleteObject permission on the bucket-scoped S3 key",
+				})
+			} else {
+				rep.Checks = append(rep.Checks, output.Check{
+					ID:      "backup.s3.prune",
+					Status:  "pass",
+					Message: fmt.Sprintf("Retention policy (%dd): pruned %d expired object(s)", s3Spec.RetentionDays, pruned),
+				})
+			}
+		}
+	} else {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.bundle",
+			Status:  "pass",
+			Message: fmt.Sprintf("Wrote encrypted backup bundle %s (%d bytes)", localPath, len(encrypted)),
+		})
+	}
+
 	// Record last successful backup timestamp for doctor.
 	state, _ := LoadState(e.StateDir, prof.App)
 	state.App = prof.App
 	state.LastSuccessfulBackup = &now
-	state.LastBackupArchive = opts.OutputPath
+	state.LastBackupArchive = archiveRef
 	_ = saveState(e.StateDir, state)
 
+	rep.Backup = bInfo
+	if shouldUpload {
+		rep.NextSteps = append(rep.NextSteps,
+			fmt.Sprintf("Verify remote backup: aura-deploy verify-backup --file <profile.yaml> --latest --key-file <key>"),
+		)
+	} else {
+		rep.NextSteps = append(rep.NextSteps,
+			"Copy the encrypted backup bundle off-host to your offsite backup store",
+			fmt.Sprintf("Verify bundle integrity: aura-deploy verify-backup --file <profile.yaml> --archive %s --key-file <key>", localPath),
+		)
+	}
+	rep.Status = "ok"
+	return Result{Report: rep, ExitCode: output.ExitOK}
+}
+
+// ListBackups lists remote .enc backup archives under the profile's S3 bucket/prefix sorted newest-first.
+func (e *Engine) ListBackups(ctx context.Context, prof profile.Profile, opts ListOptions) Result {
+	rep := output.NewReport("list-backups", prof.App)
+	if prof.Backup == nil || prof.Backup.S3 == nil {
+		rep.Status = "error"
+		rep.Error = "backup.s3 is not configured in profile"
+		return Result{Report: rep, ExitCode: output.ExitError}
+	}
+	store, err := e.resolveS3Store(prof, opts.S3EnvFile, opts.S3EnvFileExplicit)
+	if err != nil {
+		rep.Status = "error"
+		rep.Error = redact.Error(err)
+		return Result{Report: rep, ExitCode: output.ExitError}
+	}
+
+	s3Spec := *prof.Backup.S3
+	prefix := s3Spec.EffectivePrefix(prof.App) + "/"
+	objs, err := listEncryptedObjects(ctx, store, s3Spec.Bucket, prefix)
+	if err != nil {
+		rep.Status = "error"
+		rep.Error = redact.Error(err)
+		return Result{Report: rep, ExitCode: output.ExitError}
+	}
+
+	rep.Backups = make([]output.RemoteBackup, 0, len(objs))
+	for _, o := range objs {
+		rep.Backups = append(rep.Backups, output.RemoteBackup{
+			Key:          o.Key,
+			URI:          s3store.FormatS3URI(s3Spec.Bucket, o.Key),
+			SizeBytes:    o.Size,
+			LastModified: o.LastModified.UTC().Format(time.RFC3339),
+		})
+	}
 	rep.Checks = append(rep.Checks, output.Check{
-		ID:      "backup.bundle",
+		ID:      "backup.s3.list",
 		Status:  "pass",
-		Message: fmt.Sprintf("Wrote encrypted backup bundle %s (%d bytes)", opts.OutputPath, len(encrypted)),
+		Message: fmt.Sprintf("Found %d encrypted backup(s) under %s", len(rep.Backups), s3store.FormatS3URI(s3Spec.Bucket, prefix)),
 	})
-	rep.NextSteps = append(rep.NextSteps,
-		"Copy the encrypted backup bundle off-host to your offsite backup store",
-		fmt.Sprintf("Verify bundle integrity: aura-deploy verify-backup --file <profile.yaml> --archive %s --key-file <key>", opts.OutputPath),
-	)
 	rep.Status = "ok"
 	return Result{Report: rep, ExitCode: output.ExitOK}
 }
 
 // Verify checks access, AEAD authenticity, manifest integrity, required contents, and freshness.
-func (e *Engine) Verify(prof profile.Profile, opts VerifyOptions) Result {
+// Supports local paths, s3:// URIs, or --latest.
+func (e *Engine) Verify(ctx context.Context, prof profile.Profile, opts VerifyOptions) Result {
 	rep := output.NewReport("verify-backup", prof.App)
-	manifest, members, err := loadAndVerifyArchive(prof, opts.ArchivePath, opts.KeyFile)
+	localArchive, sourceURI, cleanup, err := e.resolveArchiveToLocal(ctx, prof, opts.ArchivePath, opts.Latest, opts.S3EnvFile, opts.S3EnvFileExplicit)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err != nil {
+		rep.Status = "fail"
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.verify",
+			Status:  "fail",
+			Message: redact.Error(err),
+			Remedy:  "Confirm --archive / --latest, S3 credentials, and bucket prefix",
+		})
+		return Result{Report: rep, ExitCode: output.ExitDrift}
+	}
+
+	manifest, members, err := loadAndVerifyArchive(prof, localArchive, opts.KeyFile)
 	if err != nil {
 		rep.Status = "fail"
 		rep.Checks = append(rep.Checks, output.Check{
@@ -333,6 +519,13 @@ func (e *Engine) Verify(prof profile.Profile, opts VerifyOptions) Result {
 		return Result{Report: rep, ExitCode: output.ExitDrift}
 	}
 
+	if sourceURI != "" {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.source",
+			Status:  "pass",
+			Message: fmt.Sprintf("Downloaded remote archive %s into 0600 temp file", sourceURI),
+		})
+	}
 	rep.Checks = append(rep.Checks, output.Check{
 		ID:      "backup.authenticity",
 		Status:  "pass",
@@ -414,19 +607,45 @@ func (e *Engine) Verify(prof profile.Profile, opts VerifyOptions) Result {
 
 // Restore defaults to preview (dry-run). With Execute=true, verifies authenticity, refuses
 // nonempty storage or database targets, keeps the app stopped, restores files & Postgres,
-// and records the tested restore timestamp.
+// and records the tested restore timestamp. Supports local paths, s3:// URIs, or --latest.
 func (e *Engine) Restore(ctx context.Context, prof profile.Profile, opts RestoreOptions) Result {
 	rep := output.NewReport("restore", prof.App)
-	manifest, members, err := loadAndVerifyArchive(prof, opts.ArchivePath, opts.KeyFile)
+	localArchive, sourceURI, cleanup, err := e.resolveArchiveToLocal(ctx, prof, opts.ArchivePath, opts.Latest, opts.S3EnvFile, opts.S3EnvFileExplicit)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	archiveDisplay := opts.ArchivePath
+	if sourceURI != "" {
+		archiveDisplay = sourceURI
+	}
 	if err != nil {
 		rep.Status = "fail"
 		rep.Blockers = append(rep.Blockers, output.Blocker{
 			Code:     "RESTORE_ARCHIVE_INVALID",
-			Resource: "archive:" + opts.ArchivePath,
+			Resource: "archive:" + archiveDisplay,
+			Message:  redact.Error(err),
+			Remedy:   "Verify --archive / --latest, S3 credentials, and archive availability",
+		})
+		return Result{Report: rep, ExitCode: output.ExitDrift}
+	}
+
+	manifest, members, err := loadAndVerifyArchive(prof, localArchive, opts.KeyFile)
+	if err != nil {
+		rep.Status = "fail"
+		rep.Blockers = append(rep.Blockers, output.Blocker{
+			Code:     "RESTORE_ARCHIVE_INVALID",
+			Resource: "archive:" + archiveDisplay,
 			Message:  redact.Error(err),
 			Remedy:   "Verify the archive integrity and recovery key before restoring",
 		})
 		return Result{Report: rep, ExitCode: output.ExitDrift}
+	}
+	if sourceURI != "" {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "restore.source",
+			Status:  "pass",
+			Message: fmt.Sprintf("Downloaded remote archive %s into 0600 temp file", sourceURI),
+		})
 	}
 	rep.Checks = append(rep.Checks, output.Check{
 		ID:      "restore.authenticity",
@@ -572,7 +791,7 @@ func (e *Engine) Restore(ctx context.Context, prof profile.Profile, opts Restore
 	state, _ := LoadState(e.StateDir, prof.App)
 	state.App = prof.App
 	state.LastTestedRestore = &now
-	state.LastRestoredArchive = opts.ArchivePath
+	state.LastRestoredArchive = archiveDisplay
 	_ = saveState(e.StateDir, state)
 
 	rep.Status = "ok"
@@ -582,6 +801,135 @@ func (e *Engine) Restore(ctx context.Context, prof profile.Profile, opts Restore
 		"Run: aura-deploy doctor --file <profile.yaml> --probe-write",
 	)
 	return Result{Report: rep, ExitCode: output.ExitOK}
+}
+
+func (e *Engine) resolveS3Store(prof profile.Profile, envFile string, explicit bool) (s3store.ObjectStore, error) {
+	if e.S3Store != nil {
+		return e.S3Store, nil
+	}
+	if prof.Backup == nil || prof.Backup.S3 == nil {
+		return nil, errors.New("backup.s3 is not configured in profile")
+	}
+	euid := os.Geteuid()
+	if e.GetEUID != nil {
+		euid = e.GetEUID()
+	}
+	creds, err := s3store.LoadCredentials(envFile, explicit, e.EnvFS, euid)
+	if err != nil {
+		return nil, err
+	}
+	return s3store.NewAWSClient(*prof.Backup.S3, creds)
+}
+
+func (e *Engine) resolveArchiveToLocal(
+	ctx context.Context,
+	prof profile.Profile,
+	archivePath string,
+	latest bool,
+	envFile string,
+	explicit bool,
+) (localPath string, remoteURI string, cleanup func(), err error) {
+	if latest && strings.TrimSpace(archivePath) != "" {
+		return "", "", nil, errors.New("cannot specify both --archive and --latest")
+	}
+	if !latest && strings.TrimSpace(archivePath) == "" {
+		return "", "", nil, errors.New("either --archive or --latest is required")
+	}
+
+	var bucket, key string
+	if latest {
+		if prof.Backup == nil || prof.Backup.S3 == nil {
+			return "", "", nil, errors.New("--latest requires backup.s3 in profile")
+		}
+		store, err := e.resolveS3Store(prof, envFile, explicit)
+		if err != nil {
+			return "", "", nil, err
+		}
+		s3Spec := *prof.Backup.S3
+		prefix := s3Spec.EffectivePrefix(prof.App) + "/"
+		objs, err := listEncryptedObjects(ctx, store, s3Spec.Bucket, prefix)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if len(objs) == 0 {
+			return "", "", nil, fmt.Errorf("no encrypted backups found under %s", s3store.FormatS3URI(s3Spec.Bucket, prefix))
+		}
+		bucket = s3Spec.Bucket
+		key = objs[0].Key
+		return downloadToTemp(ctx, store, bucket, key)
+	}
+
+	if b, k, ok := s3store.ParseS3URI(archivePath); ok {
+		store, err := e.resolveS3Store(prof, envFile, explicit)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return downloadToTemp(ctx, store, b, k)
+	}
+	return archivePath, "", nil, nil
+}
+
+func downloadToTemp(ctx context.Context, store s3store.ObjectStore, bucket, key string) (string, string, func(), error) {
+	tmpDir, err := os.MkdirTemp("", "aura-deploy-dl-*")
+	if err != nil {
+		return "", "", nil, err
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	dstPath := filepath.Join(tmpDir, "archive.enc")
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		cleanup()
+		return "", "", nil, err
+	}
+	_, getErr := store.GetObject(ctx, bucket, key, f)
+	closeErr := f.Close()
+	if getErr != nil {
+		cleanup()
+		return "", "", nil, getErr
+	}
+	if closeErr != nil {
+		cleanup()
+		return "", "", nil, closeErr
+	}
+	return dstPath, s3store.FormatS3URI(bucket, key), cleanup, nil
+}
+
+func listEncryptedObjects(ctx context.Context, store s3store.ObjectStore, bucket, prefix string) ([]s3store.ObjectInfo, error) {
+	all, err := store.ListObjects(ctx, bucket, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var filtered []s3store.ObjectInfo
+	for _, o := range all {
+		if strings.HasSuffix(o.Key, ".enc") {
+			filtered = append(filtered, o)
+		}
+	}
+	s3store.SortNewestFirst(filtered)
+	return filtered, nil
+}
+
+func pruneOldObjects(ctx context.Context, store s3store.ObjectStore, bucket, prefix, keepKey string, now time.Time, retentionDays int) (int, error) {
+	objs, err := listEncryptedObjects(ctx, store, bucket, prefix)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	pruned := 0
+	for _, o := range objs {
+		if o.Key == keepKey {
+			continue
+		}
+		if !o.LastModified.IsZero() && o.LastModified.Before(cutoff) {
+			if err := store.DeleteObject(ctx, bucket, o.Key); err != nil {
+				return pruned, err
+			}
+			pruned++
+		}
+	}
+	return pruned, nil
 }
 
 func (e *Engine) exportPostgres(ctx context.Context, service string) ([]byte, error) {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -18,11 +20,14 @@ import (
 	"github.com/crushthenet/aura-deploy/internal/plan"
 	"github.com/crushthenet/aura-deploy/internal/profile"
 	"github.com/crushthenet/aura-deploy/internal/redact"
+	"github.com/crushthenet/aura-deploy/internal/s3store"
 )
 
 // Options configures doctor verification.
 type Options struct {
-	ProbeWrite bool
+	ProbeWrite        bool
+	S3EnvFile         string
+	S3EnvFileExplicit bool
 	// ProbeNameFunc optionally overrides random probe filename generation in tests.
 	ProbeNameFunc func() string
 }
@@ -31,7 +36,10 @@ type Options struct {
 type Engine struct {
 	Runner   execx.Runner
 	FS       fsx.FS
+	EnvFS    fsx.FS
+	GetEUID  func() int
 	StateDir string
+	S3Store  s3store.ObjectStore
 }
 
 // Result holds the doctor report and exit code.
@@ -87,6 +95,9 @@ func (e *Engine) Run(ctx context.Context, prof profile.Profile, opts Options) Re
 	// Report last successful backup and last tested restore separately (PRD Section 8).
 	if prof.Backup != nil {
 		e.checkBackupState(prof, &rep)
+		if prof.Backup.S3 != nil {
+			e.checkS3Backup(ctx, prof, opts, &rep)
+		}
 	}
 
 	hasFailure := len(rep.Blockers) > 0
@@ -338,6 +349,120 @@ func (e *Engine) checkBackupState(prof profile.Profile, rep *output.Report) {
 			Message: fmt.Sprintf("Last tested restore: %s", state.LastTestedRestore.Format(time.RFC3339)),
 		})
 	}
+}
+
+func (e *Engine) checkS3Backup(ctx context.Context, prof profile.Profile, opts Options, rep *output.Report) {
+	envFile := strings.TrimSpace(opts.S3EnvFile)
+	if envFile == "" {
+		envFile = s3store.DefaultEnvFile
+	}
+	envFS := e.EnvFS
+	if envFS == nil {
+		envFS = fsx.OSFS{}
+	}
+	euid := os.Geteuid()
+	if e.GetEUID != nil {
+		euid = e.GetEUID()
+	}
+
+	var store s3store.ObjectStore
+	if e.S3Store != nil {
+		store = e.S3Store
+	}
+
+	if err := s3store.ValidateEnvFile(envFS, envFile, euid); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			rep.Checks = append(rep.Checks, output.Check{
+				ID:      "backup.s3.env",
+				Status:  "fail",
+				Message: fmt.Sprintf("S3 credentials env file %s does not exist", envFile),
+				Remedy:  fmt.Sprintf("Create root-only 0600 %s with S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY", envFile),
+			})
+		} else {
+			rep.Checks = append(rep.Checks, output.Check{
+				ID:      "backup.s3.env",
+				Status:  "fail",
+				Message: redact.Error(err),
+				Remedy:  fmt.Sprintf("Fix ownership and permissions: sudo chown root:root %s && sudo chmod 0600 %s", envFile, envFile),
+			})
+		}
+	} else {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.s3.env",
+			Status:  "pass",
+			Message: fmt.Sprintf("S3 credentials env file %s present with safe permissions", envFile),
+		})
+	}
+
+	if store == nil {
+		creds, err := s3store.LoadCredentials(envFile, opts.S3EnvFileExplicit, envFS, euid)
+		if err != nil {
+			// If env file failed above (e.g. non-root doctor cannot read 0600 root file), warn rather than double-fail.
+			if strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+				rep.Checks = append(rep.Checks, output.Check{
+					ID:      "backup.s3.latest",
+					Status:  "warn",
+					Message: fmt.Sprintf("Cannot read %s as current user; run doctor with sudo to verify remote S3 backup freshness", envFile),
+				})
+			}
+			return
+		}
+		client, err := s3store.NewAWSClient(*prof.Backup.S3, creds)
+		if err != nil {
+			rep.Checks = append(rep.Checks, output.Check{
+				ID:      "backup.s3.latest",
+				Status:  "fail",
+				Message: redact.Error(err),
+			})
+			return
+		}
+		store = client
+	}
+
+	s3Spec := *prof.Backup.S3
+	prefix := s3Spec.EffectivePrefix(prof.App) + "/"
+	all, err := store.ListObjects(ctx, s3Spec.Bucket, prefix)
+	if err != nil {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.s3.latest",
+			Status:  "fail",
+			Message: fmt.Sprintf("Could not list remote S3 backups under %s: %s", s3store.FormatS3URI(s3Spec.Bucket, prefix), redact.Error(err)),
+			Remedy:  "Verify bucket-scoped ListObjectsV2 permissions, endpoint, and region",
+		})
+		return
+	}
+	var encObjs []s3store.ObjectInfo
+	for _, o := range all {
+		if strings.HasSuffix(o.Key, ".enc") {
+			encObjs = append(encObjs, o)
+		}
+	}
+	if len(encObjs) == 0 {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.s3.latest",
+			Status:  "warn",
+			Message: fmt.Sprintf("No remote .enc backups found under %s", s3store.FormatS3URI(s3Spec.Bucket, prefix)),
+			Remedy:  "Run `sudo aura-deploy backup --file <profile.yaml> --key-file <key> --upload`",
+		})
+		return
+	}
+	s3store.SortNewestFirst(encObjs)
+	newest := encObjs[0]
+	age := time.Since(newest.LastModified)
+	if prof.Backup.MaxAgeHours > 0 && age > time.Duration(prof.Backup.MaxAgeHours)*time.Hour {
+		rep.Checks = append(rep.Checks, output.Check{
+			ID:      "backup.s3.latest",
+			Status:  "fail",
+			Message: fmt.Sprintf("Latest remote S3 backup %s is %s old (exceeds maxAgeHours=%d)", s3store.FormatS3URI(s3Spec.Bucket, newest.Key), age.Round(time.Minute), prof.Backup.MaxAgeHours),
+			Remedy:  "Run `sudo aura-deploy backup --file <profile.yaml> --key-file <key> --upload` and check backup schedule",
+		})
+		return
+	}
+	rep.Checks = append(rep.Checks, output.Check{
+		ID:      "backup.s3.latest",
+		Status:  "pass",
+		Message: fmt.Sprintf("Latest remote S3 backup %s (%d bytes, %s ago)", s3store.FormatS3URI(s3Spec.Bucket, newest.Key), newest.Size, age.Round(time.Second)),
+	})
 }
 
 func randomProbeName() string {

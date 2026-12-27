@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/crushthenet/aura-deploy/internal/execx"
 	"github.com/crushthenet/aura-deploy/internal/fsx"
 	"github.com/crushthenet/aura-deploy/internal/output"
 	"github.com/crushthenet/aura-deploy/internal/profile"
+	"github.com/crushthenet/aura-deploy/internal/s3store"
 )
 
 func doctorProfile() profile.Profile {
@@ -105,4 +107,50 @@ func TestDoctorFailsOnMissingRequiredConfigKey(t *testing.T) {
 	if res.ExitCode != output.ExitDrift || res.Report.Status != "fail" {
 		t.Fatalf("expected exit 2 when required config key is missing, got code=%d status=%s", res.ExitCode, res.Report.Status)
 	}
+}
+
+func TestDoctorS3BackupChecks(t *testing.T) {
+	prof := doctorProfile()
+	prof.Backup = &profile.BackupSpec{
+		IncludeStorage: []string{"data"},
+		MaxAgeHours:    24,
+		S3: &profile.S3BackupSpec{
+			Bucket:   "my-backups",
+			Prefix:   "prod-01/aura-fixture",
+			Endpoint: "https://nyc3.digitaloceanspaces.com",
+			Region:   "nyc3",
+		},
+	}
+
+	t.Run("passes with 0600 s3.env and fresh remote backup", func(t *testing.T) {
+		r, f := healthyDoctorEnv()
+		envFS := fsx.NewFakeFS()
+		envFS.Entries["/etc/aura-deploy/s3.env"] = fsx.StatInfo{Presence: fsx.PresencePresent, Mode: 0o600, UID: 0}
+		mockS3 := s3store.NewMockStore()
+		mockS3.Objects["my-backups/prod-01/aura-fixture/aura-fixture-latest.enc"] = s3store.MockObject{
+			Data: []byte("encrypted"), LastModified: time.Now().UTC().Add(-2 * time.Hour),
+		}
+
+		eng := &Engine{Runner: r, FS: f, EnvFS: envFS, GetEUID: func() int { return 0 }, StateDir: t.TempDir(), S3Store: mockS3}
+		res := eng.Run(context.Background(), prof, Options{})
+		if res.ExitCode != output.ExitOK {
+			t.Fatalf("expected exit 0, got %d checks=%+v", res.ExitCode, res.Report.Checks)
+		}
+	})
+
+	t.Run("fails on unsafe 0644 s3.env and stale remote backup", func(t *testing.T) {
+		r, f := healthyDoctorEnv()
+		envFS := fsx.NewFakeFS()
+		envFS.Entries["/etc/aura-deploy/s3.env"] = fsx.StatInfo{Presence: fsx.PresencePresent, Mode: 0o644, UID: 0}
+		mockS3 := s3store.NewMockStore()
+		mockS3.Objects["my-backups/prod-01/aura-fixture/aura-fixture-old.enc"] = s3store.MockObject{
+			Data: []byte("encrypted"), LastModified: time.Now().UTC().Add(-72 * time.Hour),
+		}
+
+		eng := &Engine{Runner: r, FS: f, EnvFS: envFS, GetEUID: func() int { return 0 }, StateDir: t.TempDir(), S3Store: mockS3}
+		res := eng.Run(context.Background(), prof, Options{})
+		if res.ExitCode != output.ExitDrift || res.Report.Status != "fail" {
+			t.Fatalf("expected exit 2 on unsafe s3.env + stale backup, got code=%d status=%s", res.ExitCode, res.Report.Status)
+		}
+	})
 }

@@ -106,6 +106,26 @@ storage:
 			yaml: baseValid + "backup:\n  includeStorage: [nonexistent]\n",
 			wantErr: "does not match any declared storage entry",
 		},
+		{
+			name: "s3 credentials in YAML rejected strictly",
+			yaml: baseValid + "backup:\n  s3:\n    bucket: my-backups\n    region: nyc3\n    secretAccessKey: nope\n",
+			wantErr: "field secretAccessKey not found",
+		},
+		{
+			name: "s3 endpoint with embedded credentials rejected",
+			yaml: baseValid + "backup:\n  s3:\n    bucket: my-backups\n    region: nyc3\n    endpoint: https://user:pass@nyc3.digitaloceanspaces.com\n",
+			wantErr: "must not embed credentials",
+		},
+		{
+			name: "s3 prefix traversal rejected",
+			yaml: baseValid + "backup:\n  s3:\n    bucket: my-backups\n    region: nyc3\n    prefix: prod/../other\n",
+			wantErr: "normalized relative prefix",
+		},
+		{
+			name: "s3 negative retentionDays rejected",
+			yaml: baseValid + "backup:\n  s3:\n    bucket: my-backups\n    region: nyc3\n    retentionDays: -1\n",
+			wantErr: "retentionDays must be >= 0",
+		},
 	}
 
 	for _, tc := range cases {

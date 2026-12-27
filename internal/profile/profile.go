@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -26,6 +27,8 @@ var (
 	processNameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 	configKeyRe   = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 	octalModeRe   = regexp.MustCompile(`^0[0-7]{3}$`)
+	s3BucketRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	s3RegionRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 	sensitivePaths = []string{
 		"/",
@@ -82,10 +85,29 @@ type PostgresSpec struct {
 	Provision bool   `yaml:"provision"`
 }
 
-// BackupSpec declares backup inclusion and freshness targets.
+// BackupSpec declares backup inclusion, freshness targets, and optional S3-compatible offsite target.
 type BackupSpec struct {
-	IncludeStorage []string `yaml:"includeStorage,omitempty"`
-	MaxAgeHours    int      `yaml:"maxAgeHours,omitempty"`
+	IncludeStorage []string      `yaml:"includeStorage,omitempty"`
+	MaxAgeHours    int           `yaml:"maxAgeHours,omitempty"`
+	S3             *S3BackupSpec `yaml:"s3,omitempty"`
+}
+
+// S3BackupSpec holds non-secret S3-compatible destination metadata (never credentials).
+type S3BackupSpec struct {
+	Bucket         string `yaml:"bucket"`
+	Prefix         string `yaml:"prefix,omitempty"`
+	Endpoint       string `yaml:"endpoint,omitempty"`
+	Region         string `yaml:"region"`
+	ForcePathStyle bool   `yaml:"forcePathStyle,omitempty"`
+	RetentionDays  int    `yaml:"retentionDays,omitempty"`
+}
+
+// EffectivePrefix returns the normalized key prefix, defaulting to app when omitted.
+func (s S3BackupSpec) EffectivePrefix(app string) string {
+	if strings.TrimSpace(s.Prefix) != "" {
+		return strings.Trim(s.Prefix, "/")
+	}
+	return app
 }
 
 // LoadFile reads, strictly decodes, and validates a profile YAML file.
@@ -258,6 +280,9 @@ func (p Profile) Validate() error {
 				seenInc[name] = true
 			}
 		}
+		if p.Backup.S3 != nil {
+			errs = append(errs, validateS3Backup(*p.Backup.S3)...)
+		}
 	}
 
 	if len(errs) > 0 {
@@ -299,4 +324,31 @@ func pathsOverlap(a, b string) bool {
 		return true
 	}
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func validateS3Backup(s S3BackupSpec) []string {
+	var errs []string
+	if !s3BucketRe.MatchString(s.Bucket) || strings.Contains(s.Bucket, "..") {
+		errs = append(errs, fmt.Sprintf("backup.s3.bucket %q must be a valid S3 bucket name", s.Bucket))
+	}
+	if s.Prefix != "" {
+		if strings.ContainsAny(s.Prefix, " \t\r\n") || strings.Contains(s.Prefix, "..") || strings.HasPrefix(s.Prefix, "/") || strings.HasSuffix(s.Prefix, "/") || path.Clean(s.Prefix) != s.Prefix {
+			errs = append(errs, fmt.Sprintf("backup.s3.prefix %q must be a normalized relative prefix without leading/trailing '/' or '..'", s.Prefix))
+		}
+	}
+	if s.Endpoint != "" {
+		u, err := url.Parse(s.Endpoint)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			errs = append(errs, fmt.Sprintf("backup.s3.endpoint %q must be a valid http:// or https:// URL", s.Endpoint))
+		} else if u.User != nil {
+			errs = append(errs, "backup.s3.endpoint must not embed credentials")
+		}
+	}
+	if !s3RegionRe.MatchString(s.Region) {
+		errs = append(errs, fmt.Sprintf("backup.s3.region %q must be a valid region identifier (e.g. nyc3, us-east-1, auto)", s.Region))
+	}
+	if s.RetentionDays < 0 {
+		errs = append(errs, fmt.Sprintf("backup.s3.retentionDays must be >= 0 (got %d)", s.RetentionDays))
+	}
+	return errs
 }

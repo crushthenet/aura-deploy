@@ -110,13 +110,13 @@ func TestBackupVerifyAndRestoreRoundTrip(t *testing.T) {
 	}
 
 	// 2. Verify-backup (valid)
-	vRes := eng.Verify(prof, VerifyOptions{ArchivePath: archivePath, KeyFile: keyFile})
+	vRes := eng.Verify(context.Background(), prof, VerifyOptions{ArchivePath: archivePath, KeyFile: keyFile})
 	if vRes.ExitCode != output.ExitOK || vRes.Report.Status != "ok" {
 		t.Fatalf("verify-backup failed: code=%d checks=%+v", vRes.ExitCode, vRes.Report.Checks)
 	}
 
 	// 3. Verify-backup fails on stale archive (> 24h)
-	staleRes := eng.Verify(prof, VerifyOptions{
+	staleRes := eng.Verify(context.Background(), prof, VerifyOptions{
 		ArchivePath: archivePath,
 		KeyFile:     keyFile,
 		Now:         func() time.Time { return time.Now().UTC().Add(48 * time.Hour) },
@@ -127,14 +127,14 @@ func TestBackupVerifyAndRestoreRoundTrip(t *testing.T) {
 
 	// 4. Verify-backup fails on wrong key and on tampered byte
 	wrongKey := makeKeyFile(t, "fedcba9876543210fedcba9876543210")
-	if res := eng.Verify(prof, VerifyOptions{ArchivePath: archivePath, KeyFile: wrongKey}); res.ExitCode != output.ExitDrift {
+	if res := eng.Verify(context.Background(), prof, VerifyOptions{ArchivePath: archivePath, KeyFile: wrongKey}); res.ExitCode != output.ExitDrift {
 		t.Fatalf("expected wrong key to fail verify-backup, got %d", res.ExitCode)
 	}
 	tamperedPath := filepath.Join(t.TempDir(), "tampered.enc")
 	raw, _ := os.ReadFile(archivePath)
 	raw[len(raw)-1] ^= 0xFF
 	_ = os.WriteFile(tamperedPath, raw, 0o600)
-	if res := eng.Verify(prof, VerifyOptions{ArchivePath: tamperedPath, KeyFile: keyFile}); res.ExitCode != output.ExitDrift {
+	if res := eng.Verify(context.Background(), prof, VerifyOptions{ArchivePath: tamperedPath, KeyFile: keyFile}); res.ExitCode != output.ExitDrift {
 		t.Fatalf("expected tampered archive to fail verify-backup, got %d", res.ExitCode)
 	}
 
